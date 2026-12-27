@@ -75,8 +75,8 @@ case "$out" in
   *) fail "unexpected message for an agent over a server: $out" ;;
 esac
 
-# A copy for the server the agent enrolls on.
-work="$(mktemp -d)"
+# A copy for the server the agent enrolls on. Not in /tmp, which can be mounted noexec.
+work="$(mktemp -d /var/tmp/solidping-test.XXXXXX)"
 cp "$(command -v solidping)" "$work/solidping-server"
 
 run --uninstall --purge
