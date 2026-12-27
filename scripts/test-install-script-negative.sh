@@ -3,7 +3,8 @@
 # download does nothing, an unsupported distribution, NixOS and a user without root
 # or sudo get an error and no change, and the binary method refuses an
 # archive whose checksum is wrong or missing (positive control: the right
-# checksum installs it). The release folders are file:// fixtures, built here.
+# checksum installs it). The --agent-* options refuse bad values and a host
+# that holds a server. The release folders are file:// fixtures, built here.
 #
 #   scripts/test-install-script-negative.sh <repo-url>
 #
@@ -115,4 +116,55 @@ test "$(stat -c '%U %a' /usr/local/bin/solidping)" = "root 755" || fail "the bin
 SOLIDPING_RELEASE_URL=file:///tmp/rel-good sh /tmp/install.sh --uninstall
 [ -e /usr/local/bin/solidping ] && fail "--uninstall kept the binary"
 
-echo "test-install-script-negative.sh: truncation, unsupported system, NixOS, no root and bad checksums all refused, good checksum installed"
+# 5. The agent options: bad values are refused before anything is installed.
+agent_refused() { # expected-text args...
+  want="$1"
+  shift
+  if out="$(SOLIDPING_RELEASE_URL=file:///tmp/rel-good sh /tmp/install.sh --method binary "$@" 2>&1)"; then
+    fail "accepted: $*"
+  fi
+  case "$out" in
+    *"$want"*) ;;
+    *) fail "unexpected message for $*: $out" ;;
+  esac
+  nothing_changed "$*"
+}
+agent_refused "go with --agent-token" --agent-server https://ping.acme.com
+agent_refused "is an enrollment token" --agent-token pat_abc
+agent_refused "is an enrollment token" --agent-token "spe_a'b"
+agent_refused "is an enrollment token" --agent-token spe_
+agent_refused "is not https" --agent-token spe_abc --agent-server http://ping.acme.com
+agent_refused "a character it should not" --agent-token spe_abc --agent-server "https://ping.acme.com/'x"
+agent_refused "is the https:// address" --agent-token spe_abc --agent-server ping.acme.com
+agent_refused "not for an agent" --agent-token spe_abc --admin-email alice@acme.com
+agent_refused "does not go with --client" --agent-token spe_abc --client
+
+# 6. An agent on a clean host: its settings, private, and a retry with a new
+# token replaces the old one. Then the server refusals, positive control first.
+env_file=/var/lib/solidping/config.env
+agent_install() {
+  SOLIDPING_RELEASE_URL=file:///tmp/rel-good sh /tmp/install.sh --method binary "$@"
+}
+agent_install --agent-token spe_abc --agent-server https://ping.acme.com/
+test "$(stat -c %a "$env_file")" = 600 || fail "$env_file is not 600"
+grep -qx "SP_NODE_ROLE='agent'" "$env_file" || fail "no agent role in $env_file"
+grep -qx "SP_AGENT_SERVER_URL='https://ping.acme.com'" "$env_file" || fail "no server URL in $env_file"
+agent_install --agent-token spe_def --agent-server http://ping.acme.com --agent-allow-insecure
+grep -qx "SP_AGENT_ENROLLMENT_TOKEN='spe_def'" "$env_file" || fail "the retry did not set the new token"
+grep -qx "SP_AGENT_ALLOW_INSECURE_SERVER='true'" "$env_file" || fail "--agent-allow-insecure was not written"
+[ "$(grep -c '^SP_AGENT_ENROLLMENT_TOKEN=' "$env_file")" = 1 ] || fail "the token is set twice"
+agent_install --agent-token spe_ghi
+grep -qx "SP_AGENT_SERVER_URL='https://solidping.io'" "$env_file" || fail "the default server is not solidping.io"
+grep -q 'ALLOW_INSECURE' "$env_file" && fail "the retry kept --agent-allow-insecure"
+rm /usr/local/bin/solidping
+echo '{}' >/var/lib/solidping/agent-keys.json
+agent_refused "already runs an agent of https://solidping.io" --agent-token spe_abc --agent-server https://ping.acme.com
+rm -rf /var/lib/solidping
+for held in solidping.db config.yml config.env; do
+  mkdir -p /var/lib/solidping
+  echo 'PORT=4000' >"/var/lib/solidping/$held"
+  agent_refused "already holds a SolidPing server" --agent-token spe_abc
+  rm -rf /var/lib/solidping
+done
+
+echo "test-install-script-negative.sh: truncation, unsupported system, NixOS, no root, bad checksums, bad agent options and an agent over a server all refused, good checksum and agent installed"

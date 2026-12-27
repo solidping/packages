@@ -4,6 +4,7 @@
 #
 #   curl -fsSL https://solidping.io/install.sh | sh
 #   curl -fsSL https://solidping.io/install.sh | sh -s -- --client
+#   curl -fsSL https://solidping.io/install.sh | sh -s -- --agent-token spe_...
 #   wget -qO- https://solidping.io/install.sh | sh     (no curl: Alpine)
 #
 # Read it before you run it:
@@ -20,7 +21,8 @@
 # Linux with systemd it installs the release binary instead, checked against
 # the release's SHA-256 checksums, and registers it with
 # `solidping service install`. Then it starts the service and prints the
-# address and the first login.
+# address and the first login. With --agent-token the same service runs as the
+# agent of a private location instead of a server.
 #
 # Source and tests: https://github.com/solidping/packages
 #
@@ -34,7 +36,12 @@
 set -eu
 
 DOCS_URL=https://docs.solidping.io/installation/linux
+AGENT_DOCS_URL=https://docs.solidping.io/features/private-locations
 DATA_DIR=/var/lib/solidping
+# Where an agent keeps its identity: written once the server accepted it.
+AGENT_KEYS_FILE="$DATA_DIR/agent-keys.json"
+# The server an agent connects to when none is given, as in the binary.
+DEFAULT_AGENT_SERVER=https://solidping.io
 BIN_PATH=/usr/local/bin
 # Pinned fingerprint of the Arch repository key (the README's lsign step).
 ARCH_KEY_FPR=57503231B9BC8463C99BC31087F4C87E46723C31
@@ -64,6 +71,12 @@ Usage: install.sh [options]
        wget -qO- https://solidping.io/install.sh | sh -s -- [options]
 
   --client                 install the CLI (sp) instead of the server
+  --agent-token TOKEN      install the agent of a private location instead of a
+                           server, enrolled with this token (spe_...). A token
+                           enrolls one agent, once (visible in ps meanwhile)
+  --agent-server URL       the server that agent connects to
+                           (default https://solidping.io)
+  --agent-allow-insecure   accept an http:// server on a trusted network
   --no-start               install, but do not enable or start the service
   --port N                 listen port, written to config.env (default 4000)
   --admin-email EMAIL      email of the admin created at first start
@@ -77,7 +90,8 @@ Usage: install.sh [options]
   -h, --help               this help
 
 --port, --admin-email and --admin-password only fill keys that
-/var/lib/solidping/config.env does not hold yet.
+/var/lib/solidping/config.env does not hold yet. A host runs a server or an
+agent, not both: --agent-token refuses a host that holds a server.
 EOF
 }
 
@@ -155,6 +169,9 @@ parse_args() {
   PORT=
   ADMIN_EMAIL=
   ADMIN_PASSWORD=
+  AGENT_TOKEN=
+  AGENT_SERVER=
+  AGENT_INSECURE=
   METHOD=
   VERSION=
   UNINSTALL=
@@ -169,6 +186,11 @@ parse_args() {
       --admin-email=*) ADMIN_EMAIL="${1#*=}" ;;
       --admin-password) [ "$#" -ge 2 ] || die "--admin-password needs a value"; ADMIN_PASSWORD="$2"; shift ;;
       --admin-password=*) ADMIN_PASSWORD="${1#*=}" ;;
+      --agent-token) [ "$#" -ge 2 ] || die "--agent-token needs a value"; AGENT_TOKEN="$2"; shift ;;
+      --agent-token=*) AGENT_TOKEN="${1#*=}" ;;
+      --agent-server) [ "$#" -ge 2 ] || die "--agent-server needs a value"; AGENT_SERVER="$2"; shift ;;
+      --agent-server=*) AGENT_SERVER="${1#*=}" ;;
+      --agent-allow-insecure) AGENT_INSECURE=1 ;;
       --method) [ "$#" -ge 2 ] || die "--method needs a value"; METHOD="$2"; shift ;;
       --method=*) METHOD="${1#*=}" ;;
       --version) [ "$#" -ge 2 ] || die "--version needs a value"; VERSION="$2"; shift ;;
@@ -215,11 +237,49 @@ parse_args() {
     die "--port, --admin-email and --admin-password are server settings, not for --client"
   fi
 
+  check_agent_args
+
   if [ -n "$CLIENT" ]; then
     BIN=sp
   else
     BIN=solidping
   fi
+}
+
+# The --agent-* options. Their values go in config.env, hence the strict
+# character sets.
+check_agent_args() {
+  if [ -z "$AGENT_TOKEN" ]; then
+    if [ -n "$AGENT_SERVER" ] || [ -n "$AGENT_INSECURE" ]; then
+      die "--agent-server and --agent-allow-insecure go with --agent-token (create a token in the dashboard: $AGENT_DOCS_URL)"
+    fi
+    return 0
+  fi
+  if [ -n "$CLIENT" ] || [ -n "$UNINSTALL" ]; then
+    die "--agent-token installs an agent: it does not go with --client or --uninstall"
+  fi
+  if [ -n "$ADMIN_EMAIL" ] || [ -n "$ADMIN_PASSWORD" ]; then
+    die "--admin-email and --admin-password are server settings, not for an agent"
+  fi
+  case "$AGENT_TOKEN" in
+    spe_ | *[!A-Za-z0-9_-]*) die "--agent-token is an enrollment token of the dashboard, spe_ followed by letters and digits" ;;
+    spe_*) ;;
+    *) die "--agent-token is an enrollment token of the dashboard, spe_ followed by letters and digits" ;;
+  esac
+  AGENT_SERVER="${AGENT_SERVER:-$DEFAULT_AGENT_SERVER}"
+  AGENT_SERVER="${AGENT_SERVER%/}"
+  case "$AGENT_SERVER" in
+    *[!][A-Za-z0-9.:/_~%-]*) die "--agent-server holds a character it should not: $AGENT_SERVER" ;;
+  esac
+  case "$AGENT_SERVER" in
+    https://?*) ;;
+    http://localhost | http://localhost[:/]* | http://127.* | "http://[::1]"*) ;;
+    http://?*)
+      [ -n "$AGENT_INSECURE" ] ||
+        die "$AGENT_SERVER is not https: anyone on the network path could pose as the server. On a trusted network, add --agent-allow-insecure"
+      ;;
+    *) die "--agent-server is the https:// address of your SolidPing, not $AGENT_SERVER" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -493,7 +553,11 @@ install_binary() {
 binary_service_install() {
   if ! systemd_running; then
     say "No running systemd here: the binary is installed, without a service."
-    say "Run it with: $BIN_PATH/solidping serve"
+    if [ -n "$AGENT_TOKEN" ]; then
+      say "Run the agent with, as root: sh -c 'cd $DATA_DIR; set -a; . ./config.env; exec $BIN_PATH/solidping serve'"
+    else
+      say "Run it with: $BIN_PATH/solidping serve"
+    fi
     NO_SERVICE=1
     return 0
   fi
@@ -510,9 +574,45 @@ server_user() {
   getent passwd solidping >/dev/null 2>&1
 }
 
-# Writes the --port / --admin-* keys config.env does not hold yet.
+# The value of a config.env key, without its quotes.
+config_env_value() { # key
+  as_root sed -n "s/^$1=//p" "$DATA_DIR/config.env" 2>/dev/null | tail -n 1 | tr -d "\"'"
+}
+
+# Whether config.env makes this host an agent, as solidping itself decides.
+configured_as_agent() {
+  as_root test -f "$DATA_DIR/config.env" || return 1
+  case "$(config_env_value SP_NODE_ROLE)" in
+    agent) return 0 ;;
+    '') [ -n "$(config_env_value SP_AGENT_ENROLLMENT_TOKEN)$(config_env_value SP_AGENT_KEYS)" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# With --agent-token, before anything is installed: the service and the data
+# folder are the ones of a server, so a host that holds a server is refused,
+# and so is an agent already enrolled on another server.
+check_agent_host() {
+  [ -n "$AGENT_TOKEN" ] || return 0
+  if configured_as_agent; then
+    current="$(config_env_value SP_AGENT_SERVER_URL)"
+    current="${current:-$DEFAULT_AGENT_SERVER}"
+    if as_root test -s "$AGENT_KEYS_FILE" && [ "${current%/}" != "$AGENT_SERVER" ]; then
+      die "this host already runs an agent of $current. Remove it first with --uninstall --purge"
+    fi
+    return 0
+  fi
+  if as_root test -e "$DATA_DIR/solidping.db" || as_root test -e "$DATA_DIR/config.yml" ||
+    as_root grep -q '^[A-Z]' "$DATA_DIR/config.env" 2>/dev/null ||
+    { systemd_running && systemctl is-active --quiet solidping; }; then
+    die "this host already holds a SolidPing server ($DATA_DIR), and an agent would use the same service: nothing changed. Run the agent in Docker instead ($AGENT_DOCS_URL), or on another host"
+  fi
+}
+
+# Writes the --port, --admin-* and --agent-* keys. The first two only when
+# config.env does not hold them yet.
 write_config_env() {
-  [ -n "$PORT$ADMIN_EMAIL$ADMIN_PASSWORD" ] || return 0
+  [ -n "$PORT$ADMIN_EMAIL$ADMIN_PASSWORD$AGENT_TOKEN" ] || return 0
   env_file="$DATA_DIR/config.env"
   if ! as_root test -d "$DATA_DIR"; then
     as_root install -d -m 0700 "$DATA_DIR"
@@ -529,6 +629,9 @@ write_config_env() {
   fi
   as_root cat "$env_file" >"$TMP/config.env"
   : >"$TMP/config.env.add"
+  if [ -n "$AGENT_TOKEN" ]; then
+    write_agent_env "$env_file"
+  fi
   set_env_key PORT "$PORT"
   set_env_key SP_ADMIN_EMAIL "$ADMIN_EMAIL"
   set_env_key SP_ADMIN_PASSWORD "$ADMIN_PASSWORD"
@@ -537,6 +640,30 @@ write_config_env() {
     as_root sh -c 'cat "$1" >>"$2"' sh "$TMP/config.env.add" "$env_file"
     CONFIG_CHANGED=1
   fi
+}
+
+# Replaces the agent keys with the ones of this run: a retry comes with a new
+# token. An agent that is already enrolled ignores the token, unless the server
+# no longer knows it.
+write_agent_env() { # env-file
+  grep -vE '^SP_(NODE_ROLE|AGENT_SERVER_URL|AGENT_ENROLLMENT_TOKEN|AGENT_KEYS_FILE|AGENT_ALLOW_INSECURE_SERVER)=' \
+    "$TMP/config.env" >"$TMP/config.env.agent" || true
+  {
+    printf "SP_NODE_ROLE='agent'\n"
+    printf "SP_AGENT_SERVER_URL='%s'\n" "$AGENT_SERVER"
+    printf "SP_AGENT_ENROLLMENT_TOKEN='%s'\n" "$AGENT_TOKEN"
+    printf "SP_AGENT_KEYS_FILE='%s'\n" "$AGENT_KEYS_FILE"
+    if [ -n "$AGENT_INSECURE" ]; then
+      printf "SP_AGENT_ALLOW_INSECURE_SERVER='true'\n"
+    fi
+  } >>"$TMP/config.env.agent"
+  if [ "$(cat "$TMP/config.env")" = "$(cat "$TMP/config.env.agent")" ]; then
+    return 0
+  fi
+  # shellcheck disable=SC2016 # expanded by the inner sh, from its arguments
+  as_root sh -c 'cat "$1" >"$2"' sh "$TMP/config.env.agent" "$1"
+  CONFIG_CHANGED=1
+  say "Set the agent's server and token in $1."
 }
 
 set_env_key() { # key value
@@ -625,6 +752,11 @@ start_server() {
     return 0
   fi
 
+  if configured_as_agent; then
+    wait_for_agent
+    return 0
+  fi
+
   port="$(configured_port)"
   say "Waiting for SolidPing on port $port..."
   i=0
@@ -652,10 +784,54 @@ start_server() {
   say "Configuration: $DATA_DIR/config.yml and config.env. Docs: https://docs.solidping.io/"
 }
 
+service_active() {
+  if systemd_running; then
+    as_root systemctl is-active --quiet solidping
+  else
+    as_root rc-service solidping status >/dev/null 2>&1
+  fi
+}
+
+# An agent serves no API. It writes its keys file once the server accepted the
+# token: that, and a service still up, is a successful install. The loopback
+# health endpoint is not used: another SolidPing (in Docker) may hold the port.
+wait_for_agent() {
+  server="$(config_env_value SP_AGENT_SERVER_URL)"
+  server="${server:-$DEFAULT_AGENT_SERVER}"
+  if [ -n "$(config_env_value SP_AGENT_KEYS)" ]; then
+    say "The agent is started. Its status is in the dashboard of $server."
+    return 0
+  fi
+  keys="$(config_env_value SP_AGENT_KEYS_FILE)"
+  keys="${keys:-$AGENT_KEYS_FILE}"
+  say "Waiting for the agent to enroll on $server..."
+  i=0
+  while ! { as_root test -s "$keys" && service_active; }; do
+    i=$((i + 1))
+    if [ "$i" -ge 60 ]; then
+      warn "the agent did not enroll on $server within 60 seconds. Is the token still valid, and the server reachable from here? Last log lines:"
+      server_logs 20 >&2
+      warn "it keeps trying. With a new token, run this script again."
+      exit 1
+    fi
+    sleep 1
+  done
+
+  say ""
+  say "The SolidPing agent is enrolled and running. Its status is in the dashboard of $server."
+  say "Its identity is in $keys: keep that file, the token does not work twice."
+  if [ "$METHOD" = package ]; then
+    say "It is upgraded with the system's packages; restart the service afterwards."
+  else
+    say "To upgrade it, run this script again without the --agent options."
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Install and uninstall
 
 do_install() {
+  check_agent_host
   if [ "$METHOD" = package ]; then
     need_downloader
     say "Adding the SolidPing repository for $FAMILY..."
