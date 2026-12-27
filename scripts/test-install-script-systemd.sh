@@ -4,6 +4,8 @@
 # running systemd as PID 1 for Arch). Runs install.sh as a user does, piped
 # into sh, then checks the service is active, /api/mgmt/version answers and
 # the first login was printed, and that --uninstall --purge removes it all.
+# Then the same with --agent-token: an agent enrolls on a throwaway server in
+# test mode, run from a copy of the installed binary on port 4200.
 #
 #   scripts/test-install-script-systemd.sh package <repo-url> <version>
 #   scripts/test-install-script-systemd.sh binary  <repo-url>
@@ -64,6 +66,19 @@ else
 fi
 root systemctl is-active --quiet solidping || fail "the service is down after a second run"
 
+# An agent does not take over the service of a server.
+if out="$(run --method "$method" --agent-token spe_abc 2>&1)"; then
+  fail "an agent was installed over a server"
+fi
+case "$out" in
+  *"already holds a SolidPing server"*) ;;
+  *) fail "unexpected message for an agent over a server: $out" ;;
+esac
+
+# A copy for the server the agent enrolls on. Not in /tmp, which can be mounted noexec.
+work="$(mktemp -d /var/tmp/solidping-test.XXXXXX)"
+cp "$(command -v solidping)" "$work/solidping-server"
+
 run --uninstall --purge
 root systemctl is-active --quiet solidping && fail "the service still runs after --purge"
 [ -e "$unit" ] && fail "--purge left $unit"
@@ -72,4 +87,40 @@ getent passwd solidping >/dev/null && fail "--purge left the solidping account"
 [ -e /usr/bin/solidping ] && fail "--purge left /usr/bin/solidping"
 [ -e /usr/local/bin/solidping ] && fail "--purge left /usr/local/bin/solidping"
 
-echo "test-install-script-systemd.sh: $method install started, answered on $port, printed the first login, and was purged"
+api=http://127.0.0.1:4200/api/v1
+(cd "$work" && SP_RUNMODE=test SP_DB_TYPE=sqlite SP_DB_DIR="$work" PORT=4200 exec ./solidping-server serve) >"$work/server.log" 2>&1 &
+server_pid=$!
+trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+i=0
+until curl -fsS -o /dev/null "$api/../mgmt/version" 2>/dev/null; do
+  i=$((i + 1))
+  [ "$i" -lt 60 ] || { tail -n 20 "$work/server.log" >&2; fail "the test server did not start"; }
+  sleep 1
+done
+
+post() { # path json: with the token of $auth when set
+  curl -fsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer ${auth:-none}" -d "$2" "$api/$1"
+}
+field() { # name: the string value of a JSON field
+  sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+auth="$(post auth/login '{"org":"test","email":"test@test.com","password":"test"}' | tr ',' '\n' | field accessToken)"
+[ -n "$auth" ] || fail "no access token from the test server"
+post orgs/test/private-regions '{"slug":"dc1","name":"DC1"}' >/dev/null
+token="$(post orgs/test/agent-enrollment-tokens '{"regionSlug":"dc1"}' | tr ',' '\n' | field token)"
+[ -n "$token" ] || fail "no enrollment token from the test server"
+
+run --method "$method" --agent-token "$token" --agent-server http://127.0.0.1:4200 2>&1 | tee "$work/agent.out"
+grep -q 'agent is enrolled and running' "$work/agent.out" || fail "the agent did not enroll"
+root systemctl is-active --quiet solidping || fail "the agent service is not active"
+curl -fsS -H "Authorization: Bearer $auth" "$api/orgs/test/agents" | grep -q 'dc1' || fail "the server lists no agent in dc1"
+root test -s /var/lib/solidping/agent-keys.json || fail "no agent-keys.json"
+
+# A plain second run (an upgrade) knows it is an agent, and keeps it.
+run --method "$method" 2>&1 | tee "$work/agent.out"
+grep -q 'agent is enrolled and running' "$work/agent.out" || fail "a second run did not see the agent"
+
+run --uninstall --purge
+[ -e /var/lib/solidping ] && fail "--purge left the agent's data"
+
+echo "test-install-script-systemd.sh: $method install started, answered on $port, printed the first login, and was purged; then an agent enrolled and was purged"
